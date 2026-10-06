@@ -8,6 +8,7 @@ export async function handleInvalidSession(queryClient?: QueryClient, options?: 
       localStorage.removeItem('playerId');
       localStorage.removeItem('playerName');
       localStorage.removeItem('signalingToken');
+      localStorage.removeItem('playerSessionToken');
     } catch {}
 
     // Clear in-memory auth cache
@@ -17,7 +18,10 @@ export async function handleInvalidSession(queryClient?: QueryClient, options?: 
     try {
       if (queryClient) {
         // invalidate game and player-stats caches
-        try { queryClient.invalidateQueries({ queryKey: ['/api/game'] }); } catch {}
+        try {
+          await queryClient.cancelQueries({ queryKey: ['/api/game'] });
+          queryClient.removeQueries({ queryKey: ['/api/game'] });
+        } catch {}
         try { queryClient.invalidateQueries({ queryKey: ['/api/player-stats'] }); } catch {}
       }
     } catch (err) {}

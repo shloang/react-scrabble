@@ -47,10 +47,9 @@ describe('Penalty-Based Scoring', () => {
     // Ф=10, Ч=5, Щ=10 = 25 total
     assert.strictEqual(calculateRemainingTilesCost(rack2), 25, 'Should calculate correct cost for high-value tiles');
 
-    // Test with blank tiles (should be 0)
+    // Unplayed wildcards cost 10 points each.
     const rack3: (string | null)[] = ['?', '?', 'А', null, null, null, null];
-    // ?=0, ?=0, А=1 = 1 total
-    assert.strictEqual(calculateRemainingTilesCost(rack3), 1, 'Should treat blanks as 0 value');
+    assert.strictEqual(calculateRemainingTilesCost(rack3), 21, 'Two wildcards and A cost 21 points');
 
     // Test with empty rack
     const rack4: (string | null)[] = [null, null, null, null, null, null, null];
@@ -218,7 +217,7 @@ describe('Penalty-Based Scoring', () => {
     assert.strictEqual(player1?.score, 83, 'Player 1 final score should be 83');
   });
 
-  test('checkGameEnd with blank tiles (value 0)', () => {
+  test('checkGameEnd charges 10 per unplayed wildcard and can change the winner', () => {
     const gameState = createTestGameState({
       tileBag: [],
       players: [
@@ -231,7 +230,7 @@ describe('Penalty-Based Scoring', () => {
         {
           id: 'player2',
           name: 'Player 2',
-          rack: ['?', '?', '?', 'А', 'Б', 'В', 'Г'], // Blanks have 0 value: 0+0+0+1+3+2+3 = 9
+          rack: ['?', '?', '?', 'А', 'Б', 'В', 'Г'], // Three wildcards plus nine ordinary points.
           score: 60
         }
       ]
@@ -240,11 +239,11 @@ describe('Penalty-Based Scoring', () => {
     const result = checkGameEnd(gameState);
     
     assert.strictEqual(result.ended, true, 'Game should end');
-    // Player 1: 50, Player 2: 60-9=51 → Player 2 wins
-    assert.strictEqual(result.winnerId, 'player2', 'Player 2 should win (60-9=51 > 50)');
+    assert.strictEqual(result.winnerId, 'player1', 'Player 1 wins after the wildcard penalties');
     
     const player2 = gameState.players.find(p => p.id === 'player2');
-    assert.strictEqual(player2?.tilePenalty, 9, 'Player 2 penalty should be 9 (blanks count as 0)');
+    assert.strictEqual(player2?.tilePenalty, 39);
+    assert.strictEqual(player2?.score, 21);
   });
 
   test('checkGameEnd game not ended when bag has tiles', () => {
@@ -269,5 +268,32 @@ describe('Penalty-Based Scoring', () => {
     const result = checkGameEnd(gameState);
     
     assert.strictEqual(result.ended, false, 'Game should not end if bag has tiles');
+  });
+
+  test('wildcard penalties apply on double skip, allow ties, and do not charge wildcards in the bag', () => {
+    const state = createTestGameState({
+      tileBag: ['?', '?'],
+      players: [
+        { id: 'player1', name: 'One', score: 50, rack: ['?'] },
+        { id: 'player2', name: 'Two', score: 41, rack: ['А'] },
+      ],
+      moves: ['player1', 'player2', 'player1', 'player2'].map((playerId, turn) => ({
+        playerId, playerName: playerId, words: [], score: 0, turn, timestamp: turn, type: 'skip',
+      })),
+    });
+    const result = checkGameEnd(state);
+    assert.deepStrictEqual(result.drawPlayerIds, ['player1', 'player2']);
+    assert.deepStrictEqual(state.players.map(player => player.tilePenalty), [10, 1]);
+    assert.deepStrictEqual(state.players.map(player => player.score), [40, 40]);
+    assert.deepStrictEqual(state.tileBag, ['?', '?']);
+  });
+
+  test('played wildcards still score zero even on word multipliers', () => {
+    const board = Array(15).fill(null).map(() => Array(15).fill(null));
+    board[7][7] = { letter: 'Я', blank: true };
+    board[7][8] = { letter: 'А' };
+    const tiles = [{ row: 7, col: 7, letter: 'Я', blank: true }, { row: 7, col: 8, letter: 'А' }];
+    const score = calculateScoreBreakdown([{ word: 'ЯА', positions: tiles }], board, tiles);
+    assert.strictEqual(score.totalScore, 2);
   });
 });

@@ -1,7 +1,16 @@
-import { defineConfig } from "vite";
+import { defineConfig, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+
+const privateStorageFiles = [
+  process.env.GAME_STATE_FILE || 'data/game-state.json',
+  process.env.GAME_CRED_FILE || 'data/credentials.json',
+  process.env.PLAYER_STATS_FILE || 'data/player-stats.json',
+].flatMap(file => {
+  const absolute = normalizePath(path.resolve(file));
+  return [absolute, `${absolute}.tmp`];
+});
 
 export default defineConfig({
   plugins: [
@@ -34,7 +43,9 @@ export default defineConfig({
   server: {
     fs: {
       strict: true,
-      deny: ["**/.*"],
+      // Only frontend sources/dependencies are public, never the saved bag.
+      allow: ['client', 'shared', 'attached_assets', 'node_modules'].map(dir => path.resolve(import.meta.dirname, dir)),
+      deny: ["**/.*", "**/*.{crt,pem}", ...privateStorageFiles],
     },
   },
 });

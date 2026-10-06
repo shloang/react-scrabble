@@ -1,5 +1,5 @@
 import { type GameState } from "@shared/schema";
-import { createHash } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -14,16 +14,30 @@ export type StoredPlayerStatsEntry = {
 
 export type StoredPlayerStats = Record<string, StoredPlayerStatsEntry>;
 
+type Credential = string | { passwordHash: string; sessionHash?: string };
+function passwordHash(credential?: Credential): string {
+  return typeof credential === 'string' ? credential : credential?.passwordHash ?? '';
+}
+function sessionMatches(credential: Credential | undefined, token: string): boolean {
+  const expected = typeof credential === 'object' ? credential?.sessionHash : undefined;
+  if (!expected || !/^[a-f0-9]{64}$/.test(expected) || !token) return false;
+  return timingSafeEqual(Buffer.from(expected, 'hex'), createHash('sha256').update(token).digest());
+}
+
 export interface IStorage {
   getGameState(): Promise<GameState | undefined>;
   saveGameState(gameState: GameState): Promise<void>;
+  setPlayerPassword(playerId: string, password: string): Promise<void>;
+  verifyPlayerPassword(playerId: string, password: string): Promise<boolean>;
+  setPlayerSessionToken(playerId: string, token: string | null): Promise<void>;
+  verifyPlayerSessionToken(playerId: string, token: string): Promise<boolean>;
   getPlayerStats?(): Promise<StoredPlayerStats>;
   savePlayerStats?(stats: StoredPlayerStats): Promise<void>;
 }
 
 export class MemStorage implements IStorage {
   private gameState: GameState | undefined;
-  private credentials: Record<string, string>; // map playerId -> passwordHash
+  private credentials: Record<string, Credential>;
   private playerStats: StoredPlayerStats;
 
   constructor() {
@@ -55,7 +69,18 @@ export class MemStorage implements IStorage {
 
   async verifyPlayerPassword(playerId: string, password: string): Promise<boolean> {
     const hash = createHash('sha256').update(password).digest('hex');
-    return this.credentials[playerId] === hash;
+    return passwordHash(this.credentials[playerId]) === hash;
+  }
+
+  async setPlayerSessionToken(playerId: string, token: string | null): Promise<void> {
+    this.credentials[playerId] = {
+      passwordHash: passwordHash(this.credentials[playerId]),
+      ...(token ? { sessionHash: createHash('sha256').update(token).digest('hex') } : {}),
+    };
+  }
+
+  async verifyPlayerSessionToken(playerId: string, token: string): Promise<boolean> {
+    return sessionMatches(this.credentials[playerId], token);
   }
 
   async findPlayerIdByName(name: string): Promise<string | undefined> {
@@ -64,11 +89,12 @@ export class MemStorage implements IStorage {
     return p?.id;
   }
 }
-class FileStorage implements IStorage {
+export class FileStorage implements IStorage {
   private filePath: string;
   private credPath: string = '';
   private statsPath: string = '';
-  private credentials: Record<string, string>;
+  private credentials: Record<string, Credential>;
+  private credentialsReady: Promise<void>;
 
   constructor(filePath?: string) {
     this.filePath = filePath || (process.env.GAME_STATE_FILE || 'data/game-state.json');
@@ -81,7 +107,7 @@ class FileStorage implements IStorage {
       fs.mkdir(dir, { recursive: true }).catch(() => {});
     } catch (e) {}
     // attempt to load credentials file if present
-    (async () => {
+    this.credentialsReady = (async () => {
       try {
         const s = await fs.readFile(this.credPath, 'utf8');
         this.credentials = JSON.parse(s) || {};
@@ -92,13 +118,10 @@ class FileStorage implements IStorage {
   }
 
   private async saveCreds() {
-    try {
-      const tmp = this.credPath + '.tmp';
-      await fs.writeFile(tmp, JSON.stringify(this.credentials), 'utf8');
-      await fs.rename(tmp, this.credPath);
-    } catch (e) {
-      // ignore
-    }
+    await fs.mkdir(path.dirname(this.credPath), { recursive: true });
+    const tmp = this.credPath + '.tmp';
+    await fs.writeFile(tmp, JSON.stringify(this.credentials), 'utf8');
+    await fs.rename(tmp, this.credPath);
   }
 
   async getGameState(): Promise<GameState | undefined> {
@@ -140,14 +163,30 @@ class FileStorage implements IStorage {
   }
 
   async setPlayerPassword(playerId: string, password: string): Promise<void> {
+    await this.credentialsReady;
     const hash = createHash('sha256').update(password).digest('hex');
     this.credentials[playerId] = hash;
     await this.saveCreds();
   }
 
   async verifyPlayerPassword(playerId: string, password: string): Promise<boolean> {
+    await this.credentialsReady;
     const hash = createHash('sha256').update(password).digest('hex');
-    return this.credentials[playerId] === hash;
+    return passwordHash(this.credentials[playerId]) === hash;
+  }
+
+  async setPlayerSessionToken(playerId: string, token: string | null): Promise<void> {
+    await this.credentialsReady;
+    this.credentials[playerId] = {
+      passwordHash: passwordHash(this.credentials[playerId]),
+      ...(token ? { sessionHash: createHash('sha256').update(token).digest('hex') } : {}),
+    };
+    await this.saveCreds();
+  }
+
+  async verifyPlayerSessionToken(playerId: string, token: string): Promise<boolean> {
+    await this.credentialsReady;
+    return sessionMatches(this.credentials[playerId], token);
   }
 
   async findPlayerIdByName(name: string): Promise<string | undefined> {

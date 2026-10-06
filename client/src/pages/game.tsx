@@ -1,8 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { MOVE_TIME, Player, PlacedTile, GameState, TILE_VALUES } from '@shared/schema';
-import { exchangeTiles } from '@shared/tileExchange';
-import { getGameState, joinGame as joinGameApi, updateGameState, validateWord, sendPreview, initializeGame, resetSession as resetSessionApi } from '@/lib/gameApi';
+import { MOVE_TIME, Player, PlacedTile, type ClientGameState as GameState, TILE_VALUES } from '@shared/schema';
+import { getGameState, joinGame as joinGameApi, updateGameState, validateWord, sendPreview, initializeGame, resetSession as resetSessionApi, shuffleTileBag } from '@/lib/gameApi';
 import { ensureWordListLoaded, isWordLocal } from '@/lib/wordLocal';
 import { extractWordsFromBoard, calculateScore, validatePlacement } from '@/lib/gameLogic';
 import GameBoard from '@/components/GameBoard';
@@ -16,7 +15,7 @@ import EndGameScreen from '@/components/EndGameScreen';
 import VoiceChat from '@/components/VoiceChat_new';
 import WordChecker from '@/components/WordChecker';
 import { Button } from '@/components/ui/button';
-import { CheckCircle, SkipForward, Sun, Moon } from 'lucide-react';
+import { CheckCircle, SkipForward, Sun, Moon, Shuffle, Loader2 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { useAudioKeepAlive } from '@/hooks/useAudioKeepAlive';
 import { usePlayerTileOrder } from '@/hooks/usePlayerTileOrder';
@@ -60,6 +59,7 @@ export default function Game() {
   });
   const [validationMessage, setValidationMessage] = useState('');
   const [isValidating, setIsValidating] = useState(false);
+  const [isShufflingBag, setIsShufflingBag] = useState(false);
   const [isError, setIsError] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [previousCurrentPlayer, setPreviousCurrentPlayer] = useState<string | null>(null);
@@ -72,8 +72,12 @@ export default function Game() {
   const [, setLocation] = useLocation();
   const statsUpdatedRef = useRef<boolean>(false);
   const lastTurnStartRef = useRef<number | null>(null);
-  const turnActionInFlightRef = useRef<'submit' | 'skip' | 'exchange' | null>(null);
+  const turnActionInFlightRef = useRef<'submit' | 'skip' | 'exchange' | 'shuffle' | null>(null);
   const timerExpiryPendingRef = useRef(false);
+
+  useEffect(() => {
+    void ensureWordListLoaded();
+  }, []);
 
   // Sync dark mode state to document and localStorage
   useEffect(() => {
@@ -959,14 +963,14 @@ export default function Game() {
     if (discardMode) {
       setSelectedDiscardIndices(prev => {
         if (prev.includes(index)) return prev.filter(i => i !== index);
-        if (prev.length >= (gameState?.tileBag.length ?? 0)) return prev;
+        if (prev.length >= (gameState?.tileBagCount ?? 0)) return prev;
         return [...prev, index];
       });
       return;
     }
 
     setSelectedTileIndex(selectedTileIndex === index ? null : index);
-  }, [discardMode, selectedTileIndex, isValidating, gameState?.paused, gameState?.gameEnded, gameState?.tileBag.length]);
+  }, [discardMode, selectedTileIndex, isValidating, gameState?.paused, gameState?.gameEnded, gameState?.tileBagCount]);
 
   // Reorder rack indices (drag within rack) - client-side only, no server update
   const handleReorderRack = useCallback(async (from: number, to: number) => {
@@ -1329,21 +1333,7 @@ export default function Game() {
         newState.board[tile.row][tile.col] = { letter: tile.letter, blank: !!tile.blank } as any;
       });
 
-      // Remove placed tiles from rack
-      typedSequence.forEach(t => {
-        if (t.fromRackIndex >= 0 && t.fromRackIndex < currentPlayer.rack.length) {
-          currentPlayer.rack[t.fromRackIndex] = null;
-        }
-      });
-
       currentPlayer.score += score;
-
-      // Refill rack
-      for (let i = 0; i < currentPlayer.rack.length; i++) {
-        if (currentPlayer.rack[i] === null && newState.tileBag.length > 0) {
-          currentPlayer.rack[i] = newState.tileBag.shift() || null;
-        }
-      }
 
       // Move to next player (defensive around players array)
       const currentIndex = Array.isArray(newState.players) ? newState.players.findIndex(p => p.id === playerId) : -1;
@@ -1366,7 +1356,12 @@ export default function Game() {
         turn: newState.turn,
         timestamp: Date.now(),
         type: 'play',
-        meta: { placedTiles }
+        meta: {
+          placedTiles: placedTiles.map(tile => ({
+            ...tile,
+            rackIndex: typedSequence.find(entry => entry.row === tile.row && entry.col === tile.col)?.fromRackIndex,
+          })),
+        }
       });
 
       await updateMutation.mutateAsync(newState);
@@ -1460,8 +1455,34 @@ export default function Game() {
     }
   };
 
+  const handleShuffleBag = async () => {
+    if (!gameState || !playerId || gameState.currentPlayer !== playerId || gameState.turn < 1) return;
+    if (gameState.paused || gameState.gameEnded || gameState.tileBagCount < 2 || isValidating || turnActionInFlightRef.current) return;
+
+    turnActionInFlightRef.current = 'shuffle';
+    setIsShufflingBag(true);
+    setIsValidating(true);
+    try {
+      await queryClient.cancelQueries({ queryKey: ['/api/game'] });
+      const result = await shuffleTileBag(gameState.revision ?? 0, gameState.turn);
+      queryClient.setQueryData(['/api/game'], result.gameState);
+      toast({ title: 'Мешок перемешан' });
+    } catch (err) {
+      toast({ variant: 'destructive', title: 'Не удалось перемешать мешок', description: err instanceof Error ? err.message : 'Попробуйте снова' });
+      try { await refetch(); } catch {}
+    } finally {
+      setIsShufflingBag(false);
+      setIsValidating(false);
+      if (turnActionInFlightRef.current === 'shuffle') turnActionInFlightRef.current = null;
+      if (timerExpiryPendingRef.current) {
+        timerExpiryPendingRef.current = false;
+        void handleSkipTurn();
+      }
+    }
+  };
+
   const handleStartDiscard = () => {
-    if (!gameState || gameState.currentPlayer !== playerId || gameState.paused || gameState.gameEnded || isValidating || gameState.tileBag.length === 0) return;
+    if (!gameState || gameState.currentPlayer !== playerId || gameState.paused || gameState.gameEnded || isValidating || gameState.tileBagCount === 0) return;
     handleRecall();
     setDiscardMode(true);
     setSelectedDiscardIndices([]);
@@ -1495,9 +1516,9 @@ export default function Game() {
       if (indices.some(index => newPlayer.rack[index] !== selectedRack?.[index])) {
         throw new Error('Фишки изменились. Выберите их для обмена заново.');
       }
-      const exchanged = exchangeTiles(newPlayer.rack, newState.tileBag, indices);
-      newPlayer.rack = exchanged.rack;
-      newState.tileBag = exchanged.tileBag;
+      if (indices.length > newState.tileBagCount) {
+        throw new Error(`В мешке осталось фишек: ${newState.tileBagCount}. Уменьшите количество для обмена.`);
+      }
       const currentIndex = newState.players.findIndex(player => player.id === pid);
       newState.currentPlayer = newState.players[(currentIndex + 1) % newState.players.length].id;
       newState.turn += 1;
@@ -1510,7 +1531,7 @@ export default function Game() {
         turn: newState.turn,
         timestamp: Date.now(),
         type: 'exchange',
-        meta: { rackIndices: indices, discarded: exchanged.discarded }
+        meta: { rackIndices: indices }
       });
 
       await updateMutation.mutateAsync(newState);
@@ -1743,7 +1764,7 @@ export default function Game() {
                     aria-pressed={!!gameState?.paused}
                     title={gameState?.paused ? `Resume (paused by ${gameState.pausedBy ?? 'someone'})` : 'Pause game'}
                   >
-                    {gameState?.paused ? 'Resume' : 'Pause'}
+                    {gameState?.paused ? 'Продолжить' : 'Пауза'}
                   </button>
                   <button
                     onClick={handleBackToLobby}
@@ -1768,7 +1789,7 @@ export default function Game() {
                       {m.type === 'skip' ? (
                         <span className="italic">Пропуск хода</span>
                       ) : m.type === 'exchange' ? (
-                        <span>Обмен фишек: {(m.meta?.discarded || []).join(', ')}</span>
+                        <span>Обмен фишек</span>
                       ) : (
                         <span>
                           {m.words.map((word, wordIdx) => (
@@ -1787,7 +1808,7 @@ export default function Game() {
                         </span>
                       )}
                     </div>
-                    <div className="text-sm font-semibold mt-1">{m.type === 'play' ? `+${m.score} очков` : m.type === 'exchange' ? `Обмен (${(m.meta?.discarded || []).length} ф.)` : 'Пропуск'}</div>
+                    <div className="text-sm font-semibold mt-1">{m.type === 'play' ? `+${m.score} очков` : m.type === 'exchange' ? `Обмен (${(m.meta?.exchangedCount ?? 0)} ф.)` : 'Пропуск'}</div>
                   </div>
                 ))}
               </div>
@@ -1848,7 +1869,7 @@ export default function Game() {
                 </div>
                 {gameState && (
                   <div className="text-sm text-muted-foreground">
-                    Фишек в мешке: <span className="font-semibold">{gameState?.tileBag?.length ?? 0}</span>
+                    Фишек в мешке: <span className="font-semibold">{gameState?.tileBagCount ?? 0}</span>
                   </div>
                 )}
 
@@ -1879,6 +1900,18 @@ export default function Game() {
                 )}
                 </div>
 
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full shrink-0 gap-2"
+                  onClick={handleShuffleBag}
+                  disabled={!isCurrentPlayer || !canEditLocalPlacement || gameState.turn < 1 || gameState.tileBagCount < 2}
+                  aria-busy={isShufflingBag}
+                  data-testid="button-shuffle-bag"
+                >
+                  {isShufflingBag ? <Loader2 className="h-4 w-4 animate-spin" /> : <Shuffle className="h-4 w-4" />}
+                  Перемешать мешок
+                </Button>
                 <WordChecker disabled={!!gameState?.gameEnded} />
 
                 <div>
@@ -1927,22 +1960,22 @@ export default function Game() {
                           variant="outline"
                           size="lg"
                           onClick={handleStartDiscard}
-                          disabled={!isCurrentPlayer || !canEditLocalPlacement || !gameState?.tileBag.length}
+                          disabled={!isCurrentPlayer || !canEditLocalPlacement || !gameState?.tileBagCount}
                           className="w-full"
                           data-testid="button-swap"
-                          title={gameState && gameState.tileBag.length === 0 ? 'Нельзя обменивать фишки: мешок пуст' : ''}
+                          title={gameState && gameState.tileBagCount === 0 ? 'Нельзя обменивать фишки: мешок пуст' : ''}
                         >
                           Обменять фишки и пропустить
                         </Button>
                       </>
                     ) : (
                       <>
-                        <div className="text-sm text-muted-foreground">Обмен: {selectedDiscardIndices.length} / {Math.min(getCurrentPlayer()?.rack.filter(Boolean).length ?? 0, gameState?.tileBag.length ?? 0)}</div>
+                        <div className="text-sm text-muted-foreground">Обмен: {selectedDiscardIndices.length} / {Math.min(getCurrentPlayer()?.rack.filter(Boolean).length ?? 0, gameState?.tileBagCount ?? 0)}</div>
                         <div className="flex gap-2">
                             <Button
                               size="lg"
                               onClick={handleConfirmDiscard}
-                              disabled={selectedDiscardIndices.length === 0 || selectedDiscardIndices.length > (gameState?.tileBag.length ?? 0) || !isCurrentPlayer || !canEditLocalPlacement}
+                              disabled={selectedDiscardIndices.length === 0 || selectedDiscardIndices.length > (gameState?.tileBagCount ?? 0) || !isCurrentPlayer || !canEditLocalPlacement}
                               className="flex-1"
                               data-testid="button-confirm-swap"
                             >

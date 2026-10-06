@@ -1,3 +1,5 @@
+import { playerSessionHeaders } from './playerSession';
+
 export async function handleApiResponse<T>(response: Response, defaultMessage: string): Promise<T> {
   const payload = await response.json().catch((error) => {
     if (error?.name === 'AbortError') throw error;
@@ -27,7 +29,9 @@ export async function requestJson<T>(url: string, init: RequestInit, defaultMess
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const headers = new Headers(playerSessionHeaders());
+    new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+    const response = await fetch(url, { ...init, headers, signal: controller.signal });
     return await handleApiResponse<T>(response, defaultMessage);
   } catch (error) {
     if (controller.signal.aborted) {

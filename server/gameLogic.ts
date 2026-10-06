@@ -237,13 +237,13 @@ export function validatePlacement(board: BoardCell[][], placedTiles: PlacedTile[
 
 /**
  * Calculate the total cost of remaining tiles in a player's rack
- * Blank tiles (?) have value 0
+ * Unplayed wildcards cost 10 points; their in-play value stays zero.
  */
 export function calculateRemainingTilesCost(rack: (string | null)[]): number {
   let totalCost = 0;
   for (const tile of rack) {
     if (tile !== null && tile !== undefined) {
-      const cost = TILE_VALUES[tile] ?? 0;
+      const cost = tile === '?' ? 10 : TILE_VALUES[tile] ?? 0;
       totalCost += cost;
     }
   }

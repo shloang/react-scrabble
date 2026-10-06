@@ -1,4 +1,4 @@
-import { GameState } from "@shared/schema";
+import type { ClientGameState as GameState } from "@shared/schema";
 import { useEffect } from 'react';
 import { Card } from "@/components/ui/card";
 import { Trophy, Award, Target, BookOpen } from "lucide-react";

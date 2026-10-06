@@ -8,7 +8,7 @@ export const MAX_PLAYERS = 4;
 
 export const TILE_VALUES: Record<string, number> = {
   А: 1, Б: 3, В: 2, Г: 3, Д: 2, Е: 1, Ж: 5, З: 5, И: 1, Й: 4, К: 2, Л: 2,
-  М: 2, Н: 1, О: 1, П: 2, Р: 2, С: 2, Т: 2, У: 3, Ф: 10, Х: 5, Ц: 9, Ч: 5,
+  М: 2, Н: 1, О: 1, П: 2, Р: 2, С: 2, Т: 2, У: 3, Ф: 9, Х: 5, Ц: 9, Ч: 5,
   Ш: 8, Щ: 10, Ы: 3, Ь: 5, Э: 8, Ю: 8, Я: 3, '?': 0
 };
 
@@ -112,6 +112,14 @@ export interface GameState {
   lastActivityAt?: number | null;
 }
 
+// The ordered bag is private server state and never part of an API response.
+// Opponents have rack: []; rackCount exposes only how many tiles they hold.
+export type ClientPlayer = Player & { rackCount: number };
+export type ClientGameState = Omit<GameState, 'tileBag' | 'players'> & {
+  tileBagCount: number;
+  players: ClientPlayer[];
+};
+
 export const playerSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -178,3 +186,5 @@ export const gameStateSchema = z.object({
 
 export type InsertPlayer = Omit<Player, 'id'>;
 export type InsertGameState = GameState;
+
+export const gameUpdateSchema = gameStateSchema.omit({ tileBag: true });

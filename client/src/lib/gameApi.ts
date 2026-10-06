@@ -1,5 +1,7 @@
-import { GameState } from "@shared/schema";
-import { apiGet, apiPost, handleApiResponse } from './apiClient';
+import type { ClientGameState as GameState } from "@shared/schema";
+import { apiGet, apiPost } from './apiClient';
+import { queryClient } from './queryClient';
+import { clearAuthCache } from './auth';
 
 export async function getGameState(): Promise<GameState | null> {
   return apiGet<GameState | null>('/api/game', 'Failed to get game state');
@@ -9,13 +11,17 @@ export async function initializeGame(): Promise<GameState> {
   return apiPost<GameState>('/api/game/init', undefined, 'Failed to initialize game');
 }
 
-export async function joinGame(playerName: string, password: string): Promise<{ playerId: string; gameState: GameState; signalingToken?: string; signalingTokenTtlMs?: number }> {
-  const response = await fetch('/api/game/join', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ playerName, password })
-  });
-  return handleApiResponse(response, 'Failed to join game');
+export async function joinGame(playerName: string, password: string): Promise<{ playerId: string; gameState: GameState; sessionToken: string; signalingToken?: string; signalingTokenTtlMs?: number }> {
+  const result = await apiPost<{ playerId: string; gameState: GameState; sessionToken: string; signalingToken?: string; signalingTokenTtlMs?: number }>(
+    '/api/game/join', { playerName, password }, 'Failed to join game',
+  );
+  await queryClient.cancelQueries({ queryKey: ['/api/game'] });
+  queryClient.removeQueries({ queryKey: ['/api/game'] });
+  clearAuthCache();
+  localStorage.setItem('playerId', result.playerId);
+  localStorage.setItem('playerSessionToken', result.sessionToken);
+  queryClient.setQueryData(['/api/game'], result.gameState);
+  return result;
 }
 
 export async function leaveGame(playerId: string): Promise<{ success: boolean; gameState?: GameState | null }> {
@@ -40,6 +46,10 @@ export async function resetSession(
 }
 
 export type UpdateResponse = { success: boolean; gameState?: GameState };
+
+export async function shuffleTileBag(revision: number, turn: number): Promise<{ success: boolean; gameState: GameState }> {
+  return apiPost('/api/game/shuffle-bag', { revision, turn }, 'Failed to shuffle the bag');
+}
 
 export async function updateGameState(gameState: GameState): Promise<UpdateResponse> {
   return apiPost<UpdateResponse, GameState>('/api/game/update', gameState, 'Failed to update game state');

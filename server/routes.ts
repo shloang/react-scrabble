@@ -4,9 +4,11 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from 'ws';
 import { storage, type StoredPlayerStats, type StoredPlayerStatsEntry } from "./storage";
-import { BOARD_SIZE, MAX_PLAYERS, TILE_DISTRIBUTION, MOVE_TIME, type GameState, type Player, gameStateSchema } from "@shared/schema";
+import { BOARD_SIZE, MAX_PLAYERS, TILE_DISTRIBUTION, MOVE_TIME, type GameState, type Player, gameUpdateSchema } from "@shared/schema";
 import { extractWordsFromBoard, calculateScoreBreakdown, checkGameEnd } from "./gameLogic";
 import { exchangeTiles } from '@shared/tileExchange';
+import { toClientGameState } from './clientGameState';
+import { drawAfterPlay, shuffleBag } from './tileDraw';
 import { loadWordDictionary, isWordValid } from "./wordDictionary";
 import os from 'os';
 import fs from 'fs';
@@ -19,6 +21,38 @@ if (USE_WORD_FILE) {
 }
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  app.use('/api', async (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.vary('Authorization');
+    res.vary('X-Player-Id');
+    try {
+      const playerId = req.get('X-Player-Id');
+      const token = req.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+      if (playerId && token && await storage.verifyPlayerSessionToken(playerId, token)) {
+        res.locals.playerId = playerId;
+      }
+      next();
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.use('/api/game', (req, res, next) => {
+    if (req.method !== 'POST' || req.path === '/join' || req.path === '/init') return next();
+    if (!res.locals.playerId) return res.status(401).json({ error: 'Sign in again to continue.' });
+    const claimedActor = req.body?.requesterId ?? req.body?.playerId;
+    if (claimedActor && claimedActor !== res.locals.playerId) {
+      return res.status(403).json({ error: 'Cannot act as another player.' });
+    }
+    next();
+  });
+
+  async function issuePlayerSession(playerId: string): Promise<string> {
+    const token = randomBytes(32).toString('hex');
+    await storage.setPlayerSessionToken(playerId, token);
+    return token;
+  }
+
   let stateMutationQueue: Promise<void> = Promise.resolve();
   type VoiceTokenRecord = { hash: string; expiresAt: number };
   type CachedStatsEntry = {
@@ -691,10 +725,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
     });
 
-    for (let i = bag.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [bag[i], bag[j]] = [bag[j], bag[i]];
-    }
+    shuffleBag(bag);
 
     return {
       board: Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null)),
@@ -763,7 +794,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const { state: gameState } = await loadActiveStateWithExpiry();
       normalizeGameStateAvatars(gameState);
-      res.json(gameState || null);
+      res.json(toClientGameState(gameState, res.locals.playerId));
     } catch (error) {
       res.status(500).json({ error: "Failed to get game state" });
     }
@@ -774,6 +805,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const id = String(req.params.id || '');
       if (!id || typeof id !== 'string') return res.status(400).json({ error: 'Invalid player id' });
+      if (res.locals.playerId !== id) return res.status(401).json({ error: 'Sign in again to continue.' });
       const { state } = await loadActiveStateWithExpiry();
       if (!state || !Array.isArray(state.players)) return res.status(404).json({ error: 'Player not found' });
       const p = state.players.find(pl => pl.id === id);
@@ -793,6 +825,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Initialize or reset game
   app.post("/api/game/init", runLocked(async (req, res) => {
     try {
+      const existing = await storage.getGameState();
+      if (existing?.players.length && res.locals.playerId !== existing.players[0].id) {
+        return res.status(403).json({ error: 'Only the authenticated host can reset a session.' });
+      }
       const bag: string[] = [];
       Object.entries(TILE_DISTRIBUTION).forEach(([letter, count]) => {
         for (let i = 0; i < count; i++) {
@@ -801,10 +837,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
       
       // Shuffle the bag
-      for (let i = bag.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [bag[i], bag[j]] = [bag[j], bag[i]];
-      }
+      shuffleBag(bag);
 
       const newGameState: GameState = {
         board: Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null)),
@@ -825,7 +858,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       bumpRevision(newGameState);
       await storage.saveGameState(newGameState);
       normalizeGameStateAvatars(newGameState);
-      res.json(newGameState);
+      res.json(toClientGameState(newGameState, res.locals.playerId));
     } catch (error) {
       res.status(500).json({ error: "Failed to initialize game" });
     }
@@ -855,10 +888,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         });
         
-        for (let i = bag.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [bag[i], bag[j]] = [bag[j], bag[i]];
-        }
+        shuffleBag(bag);
 
         gameState = {
           board: Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null)),
@@ -888,9 +918,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
 
         // Good: return existing player id and current game state
+        const sessionToken = await issuePlayerSession(existing.id);
         const signalingToken = issueVoiceToken(existing.id);
         normalizeGameStateAvatars(gameState);
-        return res.json({ playerId: existing.id, gameState, signalingToken, signalingTokenTtlMs: VOICE_TOKEN_TTL_MS });
+        return res.json({ playerId: existing.id, gameState: toClientGameState(gameState, existing.id), sessionToken, signalingToken, signalingTokenTtlMs: VOICE_TOKEN_TTL_MS });
       }
 
       if (gameInProgress(gameState)) {
@@ -926,8 +957,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       touchStateActivity(gameState);
       bumpRevision(gameState);
       await storage.saveGameState(gameState);
+      const sessionToken = await issuePlayerSession(playerId);
       const signalingToken = issueVoiceToken(playerId);
-      res.json({ playerId, gameState, signalingToken, signalingTokenTtlMs: VOICE_TOKEN_TTL_MS });
+      res.json({ playerId, gameState: toClientGameState(gameState, playerId), sessionToken, signalingToken, signalingTokenTtlMs: VOICE_TOKEN_TTL_MS });
     } catch (error) {
       res.status(500).json({ error: "Failed to join game" });
     }
@@ -942,18 +974,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { state } = await loadActiveStateWithExpiry();
       normalizeGameStateAvatars(state);
       if (!state || !Array.isArray(state.players)) {
-        return res.json({ success: true, gameState: state || null });
+        return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
       }
 
       const existingIndex = state.players.findIndex(p => p.id === playerId);
       if (existingIndex === -1) {
-        return res.json({ success: true, gameState: state });
+        return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
       }
 
       revokeVoiceToken(playerId);
+      await storage.setPlayerSessionToken(playerId, null);
 
       const wasCurrentPlayer = state.currentPlayer === playerId;
-      state.players.splice(existingIndex, 1);
+      const [departingPlayer] = state.players.splice(existingIndex, 1);
+      state.tileBag.push(...departingPlayer.rack.filter((letter): letter is string => letter !== null));
+      shuffleBag(state.tileBag);
 
       // Remove preview data for this player
       try {
@@ -968,7 +1003,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         bumpRevision(resetState);
         await storage.saveGameState(resetState);
         normalizeGameStateAvatars(resetState);
-        return res.json({ success: true, gameState: resetState });
+        return res.json({ success: true, gameState: toClientGameState(resetState, res.locals.playerId) });
       }
 
       // If removed player had the turn, pass turn to next valid player
@@ -986,7 +1021,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       bumpRevision(state);
       await storage.saveGameState(state);
       normalizeGameStateAvatars(state);
-      return res.json({ success: true, gameState: state });
+      return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
     } catch (err) {
       console.error('[Leave] failed', err);
       return res.status(500).json({ error: 'Failed to leave game' });
@@ -1019,11 +1054,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const targetIndex = state.players.findIndex((p) => p.id === targetPlayerId);
       if (targetIndex === -1) {
         normalizeGameStateAvatars(state);
-        return res.json({ success: true, gameState: state });
+        return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
       }
 
       revokeVoiceToken(targetPlayerId);
-      state.players.splice(targetIndex, 1);
+      await storage.setPlayerSessionToken(targetPlayerId, null);
+      const [removedPlayer] = state.players.splice(targetIndex, 1);
+      state.tileBag.push(...removedPlayer.rack.filter((letter): letter is string => letter !== null));
+      shuffleBag(state.tileBag);
       if (state.previews && typeof state.previews === 'object') {
         delete (state.previews as any)[targetPlayerId];
       }
@@ -1036,7 +1074,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       bumpRevision(state);
       await storage.saveGameState(state);
       normalizeGameStateAvatars(state);
-      return res.json({ success: true, gameState: state });
+      return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
     } catch (err) {
       console.error('[Kick] failed', err);
       return res.status(500).json({ error: 'Failed to remove player' });
@@ -1059,7 +1097,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const isAlreadyFreshLobbyForParticipant = isParticipant && !gameInProgress(state) && !state.gameEnded;
         if (preservePlayers && isAlreadyFreshLobbyForParticipant) {
           normalizeGameStateAvatars(state);
-          return res.json({ success: true, gameState: state });
+          return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
         }
         if ((!hostId || hostId !== requesterId) && !(preservePlayers && canParticipantResetEndedGame)) {
           return res.status(403).json({ error: 'Only lobby host can reset session' });
@@ -1070,20 +1108,55 @@ export async function registerRoutes(app: Express): Promise<Server> {
           const resetState = touchStateActivity(createFreshLobbyPreservingPlayers(state));
           bumpRevision(resetState);
           await storage.saveGameState(resetState);
-          return res.json({ success: true, gameState: resetState });
+          return res.json({ success: true, gameState: toClientGameState(resetState, res.locals.playerId) });
         }
 
-        for (const p of state.players) revokeVoiceToken(p.id);
+        for (const p of state.players) {
+          revokeVoiceToken(p.id);
+          await storage.setPlayerSessionToken(p.id, null);
+        }
       }
 
       const resetState = touchStateActivity(createEmptyGameState());
       bumpRevision(resetState);
       await storage.saveGameState(resetState);
       normalizeGameStateAvatars(resetState);
-      return res.json({ success: true, gameState: resetState });
+      return res.json({ success: true, gameState: toClientGameState(resetState, res.locals.playerId) });
     } catch (err) {
       console.error('[ResetSession] failed', err);
       return res.status(500).json({ error: 'Failed to reset session' });
+    }
+  }));
+
+  app.post('/api/game/shuffle-bag', runLocked(async (req, res) => {
+    try {
+      const { revision, turn } = req.body ?? {};
+      if (!Number.isInteger(revision) || !Number.isInteger(turn)) {
+        return res.status(400).json({ error: 'revision and turn are required' });
+      }
+      const { state } = await loadActiveStateWithExpiry();
+      if (!state || !gameInProgress(state) || state.paused) {
+        return res.status(409).json({ error: 'Bag can only be shuffled during an active, unpaused game.' });
+      }
+      if (state.currentPlayer !== res.locals.playerId || !state.players.some(player => player.id === res.locals.playerId)) {
+        return res.status(403).json({ error: 'Only the current player can shuffle the bag.' });
+      }
+      if (revision !== stateRevision(state) || turn !== state.turn) {
+        return res.status(409).json({ error: 'State is stale. Refresh and retry.' });
+      }
+      if (state.tileBag.length < 2) {
+        return res.status(400).json({ error: 'Not enough tiles left to shuffle.' });
+      }
+
+      const nextState = { ...state, tileBag: [...state.tileBag] };
+      shuffleBag(nextState.tileBag);
+      touchStateActivity(nextState);
+      bumpRevision(nextState);
+      await storage.saveGameState(nextState);
+      return res.json({ success: true, gameState: toClientGameState(nextState, res.locals.playerId) });
+    } catch (err) {
+      console.error('[ShuffleBag] failed', err);
+      return res.status(500).json({ error: 'Failed to shuffle the bag' });
     }
   }));
 
@@ -1091,7 +1164,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/game/update", runLocked(async (req, res) => {
     try {
       const updates = req.body;
-      const result = gameStateSchema.safeParse(updates);
+      const result = gameUpdateSchema.safeParse(updates);
       
       if (!result.success) {
         console.error("Invalid game state data:", result.error);
@@ -1100,12 +1173,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // If there is an existing saved state, perform scoring validation
       const { state: previous } = await loadActiveStateWithExpiry();
+      if (!previous) return res.status(400).json({ error: 'No game to update' });
+      if (!previous.players.some(player => player.id === res.locals.playerId)) {
+        return res.status(403).json({ error: 'Only participants can update the game.' });
+      }
       // Enforce server-side: reject updates if the saved game already ended
       if (previous && previous.gameEnded) {
         console.warn('[Update] rejected update: game already ended');
         return res.status(400).json({ error: 'Game has already ended' });
       }
-      const incoming = result.data as GameState;
+      const incoming: GameState = { ...previous, ...result.data, tileBag: [...previous.tileBag] };
+      if (incoming.board.length !== BOARD_SIZE || incoming.board.some(row => row.length !== BOARD_SIZE)) {
+        return res.status(400).json({ error: 'Invalid board dimensions.' });
+      }
       const prevMoves = previous?.moves?.length || 0;
       const newMoves = incoming.moves?.length || 0;
 
@@ -1174,7 +1254,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           }
         } else {
           const lastMove = incoming.moves?.[newMoves - 1];
-          if (!lastMove || lastMove.playerId !== previous.currentPlayer) {
+          if (!lastMove || lastMove.playerId !== previous.currentPlayer || lastMove.playerId !== res.locals.playerId) {
             return res.status(409).json({ error: 'Move player no longer owns the current turn.' });
           }
 
@@ -1201,15 +1281,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      // If there are more moves in the incoming state, inspect the last move
-      // Score breakdowns already accepted by the server are immutable. The
-      // client still posts a full snapshot, so copy these fields from storage
-      // before handling a newly appended move.
+      // Snapshots may contain forged racks or history. Only new move actions
+      // can consume tiles; all existing private state comes from storage.
+      incoming.players = previous.players.map(savedPlayer => {
+        const submitted = incoming.players.find(player => player.id === savedPlayer.id)!;
+        return {
+          ...savedPlayer,
+          rack: [...savedPlayer.rack],
+          ...(savedPlayer.id === res.locals.playerId ? {
+            ready: submitted.ready,
+            voiceEnabled: submitted.voiceEnabled,
+          } : {}),
+        };
+      });
       if (previous?.moves && incoming.moves) {
         const sharedMoveCount = Math.min(prevMoves, newMoves);
         for (let index = 0; index < sharedMoveCount; index++) {
-          incoming.moves[index].wordScores = previous.moves[index].wordScores;
-          incoming.moves[index].bingoBonus = previous.moves[index].bingoBonus;
+          incoming.moves[index] = structuredClone(previous.moves[index]);
         }
       }
 
@@ -1221,6 +1309,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (previous && newMoves > prevMoves && incoming.moves) {
         const lastMove = incoming.moves[incoming.moves.length - 1];
+        if (lastMove.type === 'skip' || lastMove.type === 'exchange') {
+          lastMove.words = [];
+          lastMove.score = 0;
+          lastMove.wordScores = [];
+          lastMove.bingoBonus = 0;
+        }
+        if (lastMove.type === 'skip') lastMove.meta = null;
         if (lastMove.type === 'exchange') {
           const previousPlayer = previous.players.find(player => player.id === lastMove.playerId)!;
           let indices = lastMove.meta?.rackIndices;
@@ -1239,53 +1334,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
           try {
             const exchanged = exchangeTiles(previousPlayer.rack, previous.tileBag, indices);
             incoming.tileBag = exchanged.tileBag;
-            for (let i = incoming.tileBag.length - 1; i > 0; i--) {
-              const j = Math.floor(Math.random() * (i + 1));
-              [incoming.tileBag[i], incoming.tileBag[j]] = [incoming.tileBag[j], incoming.tileBag[i]];
-            }
+            shuffleBag(incoming.tileBag);
             for (const player of incoming.players) {
               const savedPlayer = previous.players.find(saved => saved.id === player.id)!;
               player.rack = player.id === lastMove.playerId ? exchanged.rack : [...savedPlayer.rack];
               player.score = savedPlayer.score;
             }
-            lastMove.words = [];
-            lastMove.score = 0;
-            lastMove.meta = { rackIndices: indices, discarded: exchanged.discarded };
+            lastMove.meta = { exchangedCount: indices.length };
           } catch (error) {
             return res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid exchange' });
           }
         }
         // Only validate scoring for 'play' moves
         if (lastMove.type !== 'skip' && lastMove.type !== 'exchange') {
-          // Prefer placedTiles provided by the client in move.meta. Fallback to board diff.
-          let placedTiles: { row: number; col: number; letter: string }[] = [];
-          if (lastMove.meta && Array.isArray(lastMove.meta.placedTiles)) {
-            placedTiles = lastMove.meta.placedTiles as any;
-            } else {
-            for (let r = 0; r < BOARD_SIZE; r++) {
-              for (let c = 0; c < BOARD_SIZE; c++) {
-                const prevCell = previous.board[r][c];
-                const newCell = incoming.board[r][c];
-                if ((prevCell === null || prevCell === undefined) && newCell !== null && newCell !== undefined) {
-                  // newCell may be a BoardCell object; extract letter if present
-                  const letter = (newCell as any)?.letter ?? newCell;
-                  placedTiles.push({ row: r, col: c, letter });
-                }
-              }
-            }
+          const requestedTiles = Array.isArray(lastMove.meta?.placedTiles) ? lastMove.meta.placedTiles : [];
+          const placedTiles = findBoardAdditions(previous.board, incoming.board).map(({ row, col, cell }) => ({
+            row, col, letter: cell.letter, blank: !!cell.blank,
+            rackIndex: requestedTiles.find((tile: any) => tile?.row === row && tile?.col === col)?.rackIndex,
+          }));
+          const prevPlayer = previous.players.find(p => p.id === lastMove.playerId)!;
+          const newPlayer = incoming.players.find(p => p.id === lastMove.playerId)!;
+          try {
+            const drawn = drawAfterPlay(prevPlayer.rack, previous.tileBag, placedTiles);
+            newPlayer.rack = drawn.rack;
+            incoming.tileBag = drawn.tileBag;
+          } catch (error) {
+            return res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid played tiles' });
           }
+          lastMove.meta = { placedTiles };
 
           // Derive words and expected score
           const words = extractWordsFromBoard(incoming.board, placedTiles as any);
           const scoreBreakdown = calculateScoreBreakdown(words, incoming.board, placedTiles as any);
           const expectedScore = scoreBreakdown.totalScore;
-
-          // Find the player whose score increased (should be the player in lastMove.playerId)
-          const prevPlayer = previous.players.find(p => p.id === lastMove.playerId);
-          const newPlayer = incoming.players.find(p => p.id === lastMove.playerId);
-          const prevScore = prevPlayer?.score ?? 0;
-          const newScore = newPlayer?.score ?? 0;
-          const delta = newScore - prevScore;
 
           // Overwrite the client's reported move score with the server-computed expected score
           lastMove.score = expectedScore;
@@ -1300,17 +1381,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      // Reconcile tile bag to ensure counts match the canonical distribution
-      // This prevents accidental duplication or loss of tiles caused by clients
-      // or race conditions. We compute expected remaining tiles as: distribution
-      // minus tiles currently on board and tiles in players' racks, then
-      // rebuild and shuffle the bag accordingly.
-      const incomingState = result.data as GameState;
+      const incomingState = incoming;
       normalizeGameStateAvatars(incomingState);
       if (previous) {
         const previousPreviews = previous.previews && typeof previous.previews === 'object' ? previous.previews : {};
-        const incomingPreviews = incomingState.previews && typeof incomingState.previews === 'object' ? incomingState.previews : {};
-        incomingState.previews = { ...incomingPreviews, ...previousPreviews };
+        incomingState.previews = { ...previousPreviews };
         if (newMoves > prevMoves && incoming.moves && incoming.moves.length > 0) {
           const lastMove = incoming.moves[incoming.moves.length - 1];
           if (lastMove?.playerId) delete (incomingState.previews as any)[lastMove.playerId];
@@ -1347,116 +1422,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
       } catch (err) {
         console.error('[Timestamps] failed to adjust turnStart/pausedAt', err);
       }
-      try {
-        const expected: Record<string, number> = {};
-        Object.entries(TILE_DISTRIBUTION).forEach(([ltr, cnt]) => expected[ltr] = cnt);
-
-        // Build a canonical board to use for counting remaining tiles. We prefer
-        // to start from the previously saved board and then apply only the
-        // validated last play (if any). This prevents clients from accidentally
-        // sending an incoming state that omits tiles (for example during a
-        // skip) and causing the server to think those tiles are back in the bag.
-        const usedBoard = Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null)) as any[][];
-        if (previous) {
-          // clone previous board into usedBoard
-          for (let r = 0; r < BOARD_SIZE; r++) for (let c = 0; c < BOARD_SIZE; c++) usedBoard[r][c] = previous.board[r][c];
-        } else {
-          // no previous state (rare) — fall back to incoming board
-          for (let r = 0; r < BOARD_SIZE; r++) for (let c = 0; c < BOARD_SIZE; c++) usedBoard[r][c] = incomingState.board[r][c];
-        }
-
-        // If there is a new move and it's a 'play', apply the placed tiles from
-        // that move onto usedBoard so the counts include them. Prefer explicit
-        // meta.placedTiles provided by the client; otherwise fall back to a
-        // diff between previous and incoming.
-        let placedTilesForCount: { row: number; col: number; letter: string; blank?: boolean }[] = [];
-        if (previous && newMoves > prevMoves && incoming.moves && incoming.moves.length > 0) {
-          const lastMove = incoming.moves[incoming.moves.length - 1];
-          if (lastMove && lastMove.type === 'play') {
-            if (lastMove.meta && Array.isArray(lastMove.meta.placedTiles)) {
-              placedTilesForCount = lastMove.meta.placedTiles as any;
-            } else {
-              // compute diff between previous.board and incoming.board
-              for (let r = 0; r < BOARD_SIZE; r++) {
-                for (let c = 0; c < BOARD_SIZE; c++) {
-                  const prevCell = previous.board[r][c] as any;
-                  const newCell = incomingState.board[r][c] as any;
-                  if ((prevCell === null || prevCell === undefined) && newCell !== null && newCell !== undefined) {
-                    const letter = (newCell as any)?.letter ?? newCell;
-                    const blank = !!(newCell && (newCell as any).blank);
-                    placedTilesForCount.push({ row: r, col: c, letter, blank });
-                  }
-                }
-              }
-            }
-
-            // apply placed tiles onto usedBoard
-            for (const t of placedTilesForCount) {
-              usedBoard[t.row][t.col] = { letter: t.letter, blank: !!t.blank };
-            }
-          }
-        }
-
-        // subtract tiles found on the usedBoard
-        for (let r = 0; r < BOARD_SIZE; r++) {
-          for (let c = 0; c < BOARD_SIZE; c++) {
-            const cell = usedBoard[r][c] as any;
-            if (cell && cell.letter) {
-              // If the cell was a blank (wildcard) assigned to a letter, it should
-              // consume a '?' from the distribution, not the displayed letter.
-              const L = cell.blank ? '?' : (cell.letter as string);
-              if (expected[L] !== undefined) expected[L] = Math.max(0, expected[L] - 1);
-            }
-          }
-        }
-
-        // subtract tiles in player racks
-        for (const p of incomingState.players) {
-          for (const t of p.rack) {
-            if (t !== null && expected[t] !== undefined) {
-              expected[t] = Math.max(0, expected[t] - 1);
-            }
-          }
-        }
-
-        // build new bag from remaining counts
-        const rebuilt: string[] = [];
-        for (const [ltr, cnt] of Object.entries(expected)) {
-          for (let i = 0; i < cnt; i++) rebuilt.push(ltr);
-        }
-
-        // If the incoming bag length differs from rebuilt, replace and shuffle.
-        // Otherwise, if the multiset mismatches, replace but keep the client's
-        // ordering where possible to avoid surprising reorders on clients.
-        let replacedBag = false;
-        if (!Array.isArray(incomingState.tileBag) || incomingState.tileBag.length !== rebuilt.length) {
-          incomingState.tileBag = rebuilt;
-          replacedBag = true;
-        } else {
-          // Quick sanity: check multiset equality; if mismatch, replace
-          const countBag: Record<string, number> = {};
-          for (const x of incomingState.tileBag || []) countBag[x] = (countBag[x] || 0) + 1;
-          let mismatch = false;
-          for (const [ltr, cnt] of Object.entries(expected)) {
-            if ((countBag[ltr] || 0) !== cnt) { mismatch = true; break; }
-          }
-          if (mismatch) {
-            incomingState.tileBag = rebuilt;
-            replacedBag = true;
-          }
-        }
-
-        // shuffle the rebuilt bag only when we replaced it; otherwise preserve order
-        if (replacedBag) {
-          for (let i = incomingState.tileBag.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [incomingState.tileBag[i], incomingState.tileBag[j]] = [incomingState.tileBag[j], incomingState.tileBag[i]];
-          }
-        }
-      } catch (err) {
-        console.error('[TileBag Reconcile] failed', err);
-      }
-
       touchStateActivity(incomingState);
       bumpRevision(incomingState);
       await storage.saveGameState(incomingState);
@@ -1468,7 +1433,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (!saved) {
         // Shouldn't happen, but return the incoming state as fallback
-        return res.json({ success: true, gameState: incomingState });
+        return res.json({ success: true, gameState: toClientGameState(incomingState, res.locals.playerId) });
       }
 
       // Check for game end
@@ -1483,7 +1448,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         await storage.saveGameState(saved);
       }
 
-      res.json({ success: true, gameState: saved });
+      res.json({ success: true, gameState: toClientGameState(saved, res.locals.playerId) });
     } catch (error) {
       console.error("Failed to update game state:", error);
       res.status(500).json({ error: "Failed to update game state" });
@@ -1632,6 +1597,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const playerId = String(req.params.playerId || '');
       const { avatarUrl } = req.body || {};
       if (!playerId) return res.status(400).json({ error: 'playerId required' });
+      if (res.locals.playerId !== playerId) return res.status(403).json({ error: 'Cannot edit another player.' });
       if (avatarUrl !== null && avatarUrl !== undefined && typeof avatarUrl !== 'string') {
         return res.status(400).json({ error: 'avatarUrl must be a string' });
       }
@@ -1716,6 +1682,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { state } = await loadActiveStateWithExpiry();
       if (!state) return res.status(500).json({ error: 'No game state' });
 
+      if (!state.players.some(player => player.id === res.locals.playerId)) {
+        return res.status(403).json({ error: 'Only participants can send previews.' });
+      }
+      if (placedTiles.length > 0 && (state.currentPlayer !== res.locals.playerId || state.gameEnded)) {
+        return res.status(403).json({ error: 'Only the current player can place preview tiles.' });
+      }
+
       // attach previews map on state
       state.previews = state.previews || {};
       // sanitize placed tiles (row/col/letter)
@@ -1725,7 +1698,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (!changed) {
         normalizeGameStateAvatars(state);
-        return res.json({ success: true, gameState: state });
+        return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
       }
 
       if (sanitized.length > 0) {
@@ -1738,7 +1711,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       touchStateActivity(state);
       await storage.saveGameState(state);
       normalizeGameStateAvatars(state);
-      return res.json({ success: true, gameState: state });
+      return res.json({ success: true, gameState: toClientGameState(state, res.locals.playerId) });
     } catch (err) {
       console.error('[Preview] failed', err);
       return res.status(500).json({ error: 'Failed to save preview' });
@@ -1820,10 +1793,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         for (let i = 0; i < count; i++) bag.push(letter);
       });
       // shuffle bag
-      for (let i = bag.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [bag[i], bag[j]] = [bag[j], bag[i]];
-      }
+      shuffleBag(bag);
 
       state.tileBag = bag;
       // deal racks
@@ -1857,7 +1827,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       await storage.saveGameState(state);
       const { state: saved } = await loadActiveStateWithExpiry();
       normalizeGameStateAvatars(saved);
-      return res.json({ success: true, gameState: saved });
+      return res.json({ success: true, gameState: toClientGameState(saved, res.locals.playerId) });
     } catch (err) {
       console.error('[Start] failed', err);
       return res.status(500).json({ error: 'Failed to start game' });

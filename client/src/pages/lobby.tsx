@@ -1,6 +1,7 @@
 import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'wouter';
+import { playerSessionHeaders } from '@/lib/playerSession';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -11,6 +12,7 @@ import { useToast } from '@/hooks/use-toast';
 import { getStats } from '@/lib/playerStats';
 import { deriveCacheBadgeState } from '@/lib/statsCacheDisplay';
 import { hasGameInProgress } from '@/lib/sessionPhase';
+import { ensureWordListLoaded } from '@/lib/wordLocal';
 import JoinGameDialog from '@/components/JoinGameDialog';
 import handleInvalidSession from '@/lib/session';
 import { joinGame as joinGameApi } from '@/lib/gameApi';
@@ -140,6 +142,10 @@ export default function Lobby() {
   useEffect(() => {
     // ensure query exists on mount
     try { refetch(); } catch {}
+  }, []);
+
+  useEffect(() => {
+    void ensureWordListLoaded();
   }, []);
 
   const playerId = typeof window !== 'undefined' ? localStorage.getItem('playerId') : null;
@@ -394,7 +400,7 @@ export default function Lobby() {
 
       const resp = await fetch('/api/game/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...playerSessionHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: storedId }),
       });
       if (resp.ok) {
@@ -479,7 +485,10 @@ export default function Lobby() {
         localStorage.removeItem('playerId');
         localStorage.removeItem('playerName');
         localStorage.removeItem('signalingToken');
+        localStorage.removeItem('playerSessionToken');
       } catch {}
+      await queryClient.cancelQueries({ queryKey: ['/api/game'] });
+      queryClient.removeQueries({ queryKey: ['/api/game'] });
       setAuthState('invalid');
       setLocation('/');
       toast({ title: 'Вы покинули лобби' });
@@ -699,7 +708,7 @@ export default function Lobby() {
     try {
       const resp = await fetch(`/api/player/${encodeURIComponent(activeSessionPlayer.id)}/avatar`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...playerSessionHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ avatarUrl }),
       });
 

@@ -1,3 +1,5 @@
+import { playerSessionHeaders } from './playerSession';
+
 const TTL = 5 * 60 * 1000; // 5 minutes
 type CacheVal = { ok: boolean; player?: any };
 type CacheEntry = { ts: number; val: CacheVal };
@@ -13,7 +15,7 @@ export async function validatePlayerId(playerId: string, force = false): Promise
   if (cached && (now - cached.ts) > TTL) cache.delete(playerId);
 
   try {
-    const resp = await fetch(`/api/player/${encodeURIComponent(playerId)}`);
+    const resp = await fetch(`/api/player/${encodeURIComponent(playerId)}`, { headers: playerSessionHeaders() });
     if (!resp.ok) {
       // Don't mutate localStorage here; let callers decide how to handle invalid sessions.
       const out = { ok: false };
