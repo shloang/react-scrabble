@@ -1340,7 +1340,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
               player.rack = player.id === lastMove.playerId ? exchanged.rack : [...savedPlayer.rack];
               player.score = savedPlayer.score;
             }
-            lastMove.meta = { exchangedCount: indices.length };
+            lastMove.meta = { exchangedCount: exchanged.discarded.length, discarded: exchanged.discarded };
           } catch (error) {
             return res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid exchange' });
           }

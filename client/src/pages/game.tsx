@@ -1789,7 +1789,9 @@ export default function Game() {
                       {m.type === 'skip' ? (
                         <span className="italic">Пропуск хода</span>
                       ) : m.type === 'exchange' ? (
-                        <span>Обмен фишек</span>
+                        <span className="break-words" data-testid="exchange-letters">
+                          Обмен фишек{Array.isArray(m.meta?.discarded) && m.meta.discarded.length > 0 ? `: ${m.meta.discarded.join(', ')}` : ''}
+                        </span>
                       ) : (
                         <span>
                           {m.words.map((word, wordIdx) => (
@@ -1839,7 +1841,7 @@ export default function Game() {
               
           </main>
 
-          <aside className="lg:w-80 lg:flex-none flex flex-col gap-3 min-w-0 lg:min-h-0 lg:h-full lg:overflow-y-auto pr-1">
+          <aside className="w-full max-w-full lg:w-80 lg:flex-none flex flex-col gap-3 min-w-0 lg:min-h-0 lg:h-full overflow-x-hidden lg:overflow-y-auto [&>*]:shrink-0 pr-1" data-testid="game-right-panel">
             {(//isCurrentPlayer && (
               <>
                 <div className="flex items-center justify-between gap-2">
@@ -1874,14 +1876,14 @@ export default function Game() {
                 )}
 
                 {/* Active placed-word status */}
-                <div className={placedWordStatuses.length > 0 ? '' : 'hidden'}>
+                <div className={placedWordStatuses.length > 0 ? 'w-full min-w-0 max-w-full' : 'hidden'} data-testid="placed-word-preview">
                 {placedWordStatuses.length > 0 && (
-                  <div className="flex gap-2 mt-2 flex-wrap">
+                  <div className="flex w-full min-w-0 gap-2 mt-2 flex-wrap">
                     {placedWordStatuses.map((p, i) => (
                       <div
                         key={`${p.word}-${i}`}
                         className={
-                          `px-2 py-1 rounded font-semibold text-sm ` +
+                          `min-w-0 max-w-full [overflow-wrap:anywhere] px-2 py-1 rounded font-semibold text-sm ` +
                           (p.status === 'valid'
                             ? 'bg-green-100 text-green-800'
                             : p.status === 'invalid'
@@ -1894,7 +1896,7 @@ export default function Game() {
                     ))}
                     {/* potential score for the full placement when valid */}
                     {potentialScore !== null && placedWordStatuses.length > 0 && placedWordStatuses.every(p => p.status === 'valid') && (
-                      <div className="px-2 py-1 rounded font-semibold text-sm bg-green-100 text-green-800">+{potentialScore} очков</div>
+                      <div className="min-w-0 max-w-full break-words px-2 py-1 rounded font-semibold text-sm bg-green-100 text-green-800">+{potentialScore} очков</div>
                     )}
                   </div>
                 )}

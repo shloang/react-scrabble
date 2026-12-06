@@ -91,8 +91,15 @@ function assertClientPayload(body: any, viewerId?: string) {
     if (player.id !== viewerId) assert.deepEqual(player.rack, [], 'Other racks must not appear in any response');
   }
   for (const move of state.moves ?? []) {
-    assert.equal(move.meta?.discarded, undefined);
     assert.equal(move.meta?.rackIndices, undefined);
+    assert.equal(move.meta?.tileBag, undefined);
+    if (move.type === 'exchange') {
+      assert.ok(Object.keys(move.meta).every(key => key === 'exchangedCount' || key === 'discarded'));
+      if (move.meta.discarded) {
+        assert.ok(move.meta.discarded.every((letter: string) => Object.hasOwn(TILE_DISTRIBUTION, letter)));
+        assert.equal(move.meta.exchangedCount, move.meta.discarded.length);
+      }
+    }
   }
 }
 
@@ -799,7 +806,7 @@ test('exchanges exactly six from a six-tile bag using saved rack and bag data', 
   assert.deepEqual(saved.players[1].rack, []);
   assert.equal('tileBag' in saved, false);
   assert.equal(saved.tileBagCount, 6);
-  assert.deepEqual(saved.moves?.at(-1)?.meta, { exchangedCount: 6 });
+  assert.deepEqual(saved.moves?.at(-1)?.meta, { exchangedCount: 6, discarded: state.players[0].rack.slice(0, 6) });
   assert.deepEqual([...(await storage.getGameState())!.tileBag].sort(), state.players[0].rack.slice(0, 6).sort());
   assert.equal(saved.players[0].score, state.players[0].score);
   assert.deepEqual(saved.board, state.board);
@@ -807,6 +814,26 @@ test('exchanges exactly six from a six-tile bag using saved rack and bag data', 
   assert.equal(saved.previews?.p1, undefined);
   assert.deepEqual(saved.previews?.p2, state.previews.p2);
   assert.equal((await postJson('/api/game/update', update)).status, 409);
+});
+
+test('exchange history publishes only server-verified returned tiles, including blanks and duplicates', async () => {
+  const state = makeDrawState();
+  state.players[0].rack = ['?', 'А', 'А', 'Б', 'В', 'Г', 'Д'];
+  await storage.saveGameState(state);
+  const update = makeExchangeUpdate(state, [2, 0, 1]);
+  update.moves![0].meta!.discarded = ['FAKE'];
+  update.moves![0].meta!.replacementTiles = ['FAKE'];
+  const result = await postJson('/api/game/update', update, 'p1');
+  assert.equal(result.status, 200);
+  const expected = { exchangedCount: 3, discarded: ['?', 'А', 'А'] };
+  assert.deepEqual(result.body.gameState.moves[0].meta, expected);
+  assert.deepEqual((await storage.getGameState())!.moves![0].meta, expected);
+  assert.deepEqual(result.body.gameState.players[0].rack, [...state.tileBag.slice(0, 3), 'Б', 'В', 'Г', 'Д']);
+  for (const viewer of [undefined, 'p1', 'p2']) {
+    const response = await getStats('/api/game', viewer);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.moves[0].meta, expected);
+  }
 });
 
 test('exchange rejects duplicate slots, empty slots and an empty bag', async () => {

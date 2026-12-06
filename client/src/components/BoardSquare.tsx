@@ -73,7 +73,7 @@ function BoardTile({
           : '';
 
   return (
-    <div ref={containerRef} className={`w-[85%] h-[85%] rounded-md transition-shadow ${outlineClass}`}>
+    <div ref={containerRef} className={`w-[85%] h-[85%] rounded-md transition-shadow ${outlineClass}`} data-word-highlight={highlight ?? undefined}>
       <Tile
         letter={letter}
         isBlank={!!isBlankPlaced}
@@ -101,7 +101,7 @@ function BoardTile({
           }
         } : undefined}
         onDragEnd={canDrag ? () => { document.body.classList.remove('dragging'); } : undefined}
-        isSelected={isLastMove}
+        isSelected={isLastMove && !highlight}
       />
     </div>
   );

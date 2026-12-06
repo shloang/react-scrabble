@@ -1,7 +1,8 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import { BOARD_SIZE, SPECIAL_SQUARES, SquareType, PlacedTile, BoardCell } from "@shared/schema";
 import BoardSquare from "./BoardSquare";
 import { useElementSize } from "@/hooks/useElementSize";
+import { getWordHighlights, type WordStatus } from "@/lib/wordHighlights";
 
 interface GameBoardProps {
   board: BoardCell[][];
@@ -10,7 +11,7 @@ interface GameBoardProps {
   canEditPlacedTiles?: boolean;
   onSquareClick?: (row: number, col: number) => void;
   onTileDrop?: (row: number, col: number, data: any) => void;
-  placedWordStatuses?: { word: string; positions: { row: number; col: number }[]; status: 'valid' | 'invalid' | 'checking' }[];
+  placedWordStatuses?: WordStatus[];
   typingCursor?: { row: number; col: number; direction: 'right' | 'down' } | null;
   lastMovePositions?: { row: number; col: number }[];
   previews?: Record<string, PlacedTile[]>;
@@ -27,6 +28,7 @@ function getSquareType(row: number, col: number): SquareType {
 
 function GameBoard({ board, committedBoard, placedTiles, canEditPlacedTiles = true, onSquareClick, onTileDrop, placedWordStatuses, lastMovePositions, typingCursor, previews }: GameBoardProps) {
   const { ref: boardAreaRef, size } = useElementSize<HTMLDivElement>();
+  const highlights = useMemo(() => getWordHighlights(placedWordStatuses), [placedWordStatuses]);
   const boardSize = Math.floor(Math.min(size.width || 0, size.height || 0, 900));
   const boardStyle = boardSize > 0
     ? { width: `${boardSize}px`, height: `${boardSize}px` }
@@ -57,16 +59,7 @@ function GameBoard({ board, committedBoard, placedTiles, canEditPlacedTiles = tr
               (t: any) => t.row === rowIndex && t.col === colIndex && t.blank
             );
             
-            // Determine highlight status for this square based on placedWordStatuses
-            let highlight: 'valid' | 'invalid' | 'checking' | null = null;
-            if (placedWordStatuses) {
-              for (const w of placedWordStatuses) {
-                if (w.positions.some(p => p.row === rowIndex && p.col === colIndex)) {
-                  highlight = w.status;
-                  break;
-                }
-              }
-            }
+            const highlight = highlights.get(`${rowIndex}-${colIndex}`) ?? null;
 
             const cellObj = cell as BoardCell;
             const letter = cellObj ? (cellObj as any).letter : null;
@@ -168,8 +161,8 @@ function sameTypingCursor(
 }
 
 function sameWordStatuses(
-  a?: { word: string; positions: { row: number; col: number }[]; status: 'valid' | 'invalid' | 'checking' }[],
-  b?: { word: string; positions: { row: number; col: number }[]; status: 'valid' | 'invalid' | 'checking' }[]
+  a?: WordStatus[],
+  b?: WordStatus[]
 ) {
   if (a === b) return true;
   if (!a && !b) return true;

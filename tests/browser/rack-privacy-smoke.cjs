@@ -62,7 +62,7 @@ module.exports = async ({ chromium }) => {
       if (url.pathname.startsWith('/api/player-stats/')) return json({ wins: 0, losses: 0, draws: 0, games: 0, score: 0, cacheStatus: 'fresh', cachedAt: Date.now() });
       if (url.pathname === '/api/wordlist') {
         dictionaryRequests++;
-        return route.fulfill({ contentType: 'text/plain', body: 'кот\n' });
+        return route.fulfill({ contentType: 'text/plain', body: 'кот\nмир\n' });
       }
       if (url.pathname.startsWith('/api/validate-word/')) {
         validationRequests++;
@@ -194,8 +194,85 @@ module.exports = async ({ chromium }) => {
     await page.getByTestId('tile-rack').getByTestId('tile-к').waitFor();
     await page.getByTestId('square-7-8').getByTestId('tile-я').waitFor();
     assert.equal(dictionaryRequests, 2, 'direct game reload also warms the dictionary');
+
+    const crossingBoard = Array.from({ length: 15 }, () => Array(15).fill(null));
+    crossingBoard[5][7] = { letter: 'В' };
+    crossingBoard[6][7] = { letter: 'Э' };
+    crossingBoard[7][8] = { letter: 'И' };
+    crossingBoard[7][9] = { letter: 'Р' };
+    state = { ...state, board: crossingBoard, currentPlayer: 'p1', turn: 3, previews: {}, revision: state.revision + 1,
+      players: state.players.map(player => player.id === 'p1' ? { ...player, rack: ['М', 'О', 'Т', 'А', 'Е', '?', 'И'] } : player),
+      moves: [
+        { playerId: 'p2', playerName: 'Bob', type: 'exchange', words: [], score: 0, turn: 1, timestamp: Date.now() - 3000, meta: { exchangedCount: 4 } },
+        { playerId: 'p1', playerName: 'Alice', type: 'exchange', words: [], score: 0, turn: 2, timestamp: Date.now() - 2000, meta: { exchangedCount: 3, discarded: ['А', 'А', '?'] } },
+        { playerId: 'p2', playerName: 'Bob', type: 'play', words: [], score: 0, turn: 3, timestamp: Date.now() - 1000,
+          meta: { placedTiles: [{ row: 5, col: 7, letter: 'В' }, { row: 6, col: 7, letter: 'Э' }] } },
+      ] };
+    await page.reload();
+    await page.getByTestId('tile-rack').getByTestId('tile-м').click();
+    await page.getByTestId('square-7-7').click();
+    for (const row of [5, 6, 7]) {
+      const square = page.getByTestId(`square-${row}-7`);
+      await square.locator('[data-word-highlight="invalid"]').waitFor();
+      assert.equal(await square.locator('[data-word-highlight]').evaluate(element => element.classList.contains('ring-red-500')), true);
+      assert.equal(await square.locator('.ring-primary').count(), 0, 'last-move green must not cover a validation outline');
+    }
+    for (const col of [8, 9]) await page.getByTestId(`square-7-${col}`).locator('[data-word-highlight="valid"]').waitFor();
+    assert.deepEqual(await page.getByTestId('exchange-letters').allTextContents(), ['Обмен фишек: А, А, ?', 'Обмен фишек']);
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('[data-word-highlight="invalid"]'))
+      .every(element => getComputedStyle(element).boxShadow.includes('rgb(239, 68, 68)')));
+    await page.screenshot({ path: path.join(os.tmpdir(), 'scrabble-crossing-highlights.png') });
+    await page.getByTestId('button-recall').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-word-highlight]').length === 0);
+    assert.equal(await page.getByTestId('square-5-7').locator('.ring-primary').count(), 1, 'last-move highlight returns when validation is cleared');
+
+    // Seven placements form eight maximum-length words to stress sidebar wrapping.
+    const crowdedBoard = Array.from({ length: 15 }, () => Array.from({ length: 15 }, () => ({ letter: 'Щ' })));
+    for (let col = 4; col <= 10; col++) crowdedBoard[7][col] = null;
+    state = { ...state, board: crowdedBoard, previews: {}, moves: [], revision: state.revision + 1,
+      players: state.players.map(player => player.id === 'p1' ? { ...player, rack: Array(7).fill('Щ') } : player) };
+    await page.reload();
+    const panel = page.getByTestId('game-right-panel');
+    await panel.waitFor();
+    const initialPanelWidth = (await panel.boundingBox()).width;
+    const initialBoardWidth = (await page.getByTestId('game-board').boundingBox()).width;
+    for (let col = 4; col <= 10; col++) {
+      await page.getByTestId('tile-rack').getByTestId('tile-щ').first().click();
+      await page.getByTestId(`square-7-${col}`).click();
+    }
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="placed-word-preview"] .bg-red-100').length === 8);
+    assert.equal((await panel.boundingBox()).width, initialPanelWidth, 'word previews must not widen the sidebar');
+    assert.equal((await page.getByTestId('game-board').boundingBox()).width, initialBoardWidth, 'word previews must not squeeze the board');
+    for (const viewport of [
+      { width: 1440, height: 900 }, { width: 1024, height: 768 },
+      { width: 390, height: 844 }, { width: 320, height: 740 },
+    ]) {
+      await page.setViewportSize(viewport);
+      if (viewport.width === 320) await page.evaluate(() => { document.documentElement.style.fontSize = '24px'; });
+      await page.getByTestId('placed-word-preview').scrollIntoViewIfNeeded();
+      const geometry = await page.getByTestId('placed-word-preview').evaluate(preview => {
+        const panel = preview.closest('aside');
+        const bounds = panel.getBoundingClientRect();
+        const chips = Array.from(preview.querySelectorAll('.bg-red-100'));
+        const rects = chips.map(chip => chip.getBoundingClientRect());
+        return {
+          inside: rects.every(rect => rect.left >= bounds.left && rect.right <= bounds.right),
+          textFits: chips.every(chip => chip.scrollWidth <= chip.clientWidth && chip.scrollHeight <= chip.clientHeight),
+          noOverlap: rects.every((rect, i) => rects.every((other, j) => i === j || rect.right <= other.left || other.right <= rect.left || rect.bottom <= other.top || other.bottom <= rect.top)),
+          right: bounds.right,
+        };
+      });
+      assert.equal(geometry.inside, true, `preview chips must fit at ${viewport.width}px`);
+      assert.equal(geometry.textFits, true, `preview text must wrap at ${viewport.width}px`);
+      assert.equal(geometry.noOverlap, true, 'preview chips must not overlap');
+      assert.ok(geometry.right <= viewport.width);
+      const screenshot = path.join(os.tmpdir(), `scrabble-word-preview-${viewport.width}.png`);
+      await page.screenshot({ path: screenshot });
+      console.log(`Screenshot: ${screenshot}`);
+    }
     assert.deepEqual(errors, []);
     console.log('PASS: authentication, rack privacy, previews, lobby dictionary preload and cache reuse, bag shuffle permissions, pending/error recovery, responsive layout and reload; no React errors');
+    console.log('PASS: invalid crossing words override valid and last-move highlights, returned letters/count-only history render, eight long previews fit desktop/mobile and enlarged text');
   } finally {
     await browser.close();
   }
