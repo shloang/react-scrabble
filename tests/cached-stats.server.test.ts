@@ -734,14 +734,18 @@ test('accepts a normal skip with an unchanged board and current move actor', asy
   assert.equal(response.body.gameState.board[7][7], null);
 });
 
-test('a non-host participant can start when all four players are ready', async () => {
+test('a non-host can start a ready lobby and the first player in shuffled order opens', async (t) => {
+  t.mock.method(Math, 'random', () => 0.4);
   const state = makeState({ players: ['p1', 'p2', 'p3', 'p4'].map(id => ({ ...makePlayer(id, id, 0), ready: true })) });
   await storage.saveGameState(state);
   const started = await postJson('/api/game/start', { requesterId: 'p4' });
   assert.equal(started.status, 200);
-  assert.equal(started.body.gameState.turn, 1);
-  assert.equal(started.body.gameState.players.length, 4);
-  assert.ok(started.body.gameState.players.every((player: any) => player.rackCount === 7));
+  const gameState = started.body.gameState as ClientGameState;
+  assert.equal(gameState.turn, 1);
+  assert.equal(gameState.players.length, 4);
+  assert.notDeepEqual(gameState.players.map(player => player.id), ['p1', 'p2', 'p3', 'p4']);
+  assert.equal(gameState.currentPlayer, gameState.players[0].id);
+  assert.ok(gameState.players.every(player => player.rackCount === 7));
   const again = await postJson('/api/game/start', { requesterId: 'p2' });
   assert.equal(again.status, 409);
 });

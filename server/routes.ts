@@ -1804,13 +1804,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         p.ready = false; // reset ready flag
       }
 
-      const firstTurnIndex = Math.floor(Math.random() * state.players.length);
-      const firstTurnPlayerId = state.players[firstTurnIndex]?.id ?? state.players[0]?.id ?? null;
-
-      // reset board/moves and set current player explicitly at random
+      // Reset the board and give the opening turn to the first player in shuffled order.
       state.board = Array(BOARD_SIZE).fill(null).map(() => Array(BOARD_SIZE).fill(null));
       state.moves = [];
-      state.currentPlayer = firstTurnPlayerId;
+      state.currentPlayer = state.players[0].id;
       state.turn = 1;
       state.turnStart = Date.now();
       state.paused = true;
